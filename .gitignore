@@ -23,3 +23,6 @@ service-logs/
 *.pdb
 *.zip
 __pycache__/
+
+codex-home/
+.wake-codex/

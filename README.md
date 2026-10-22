@@ -6,7 +6,7 @@ Both service components are compiled Rust. The existing wake URL and iPad Shortc
 
 Open `https://wake.ppapxd784.xyz` in Safari. Enter the existing wake-page password once to connect this device, then use Share → Add to Home Screen and keep Open as Web App enabled. The Home Screen app may require its own first-time pairing because Safari and installed apps can have separate storage.
 
-The app shows request sent → a new Windows boot online → Clash starting → proxy ready → ChatGPT starting → apps ready. Status refreshes every three seconds while the app is visible. An expired request or an unavailable phone is displayed explicitly. A heartbeat older than twelve seconds is not treated as a live PC. “Apps ready” means the two app processes and the local Clash proxy are running; it does not prove the remote proxy or ChatGPT account is connected.
+The app shows request sent → a new Windows boot online → Clash starting → proxy ready → Codex connecting → remote host ready. Status refreshes every three seconds while the app is visible. An expired request or an unavailable phone is displayed explicitly. A heartbeat older than twelve seconds is not treated as a live PC. “Ready” means the Clash proxy accepts connections and Codex reports its remote relay connected. It does not prove that an iPad has paired or completed a remote task.
 
 HTML, CSS, JavaScript, icons and the web-app manifest are embedded in the Rust phone binary. No frontend framework or native iOS build tools are needed. A service worker caches only public app files, never API responses, credentials or wake requests. It cannot wake the PC without a network connection. The device stores its wake-page authorization locally for one-tap access; Disconnect device removes it from that browser/app.
 
@@ -50,12 +50,12 @@ The Shortcut sends `POST https://wake.ppapxd784.xyz/api/wake` with `Authorizatio
 ## What happens
 
 1. The phone records a one-time request, the last reported PC boot ID, and a ten-minute expiry, then sends the wake packet.
-2. Windows starts `pc-agent.exe` through the **Wake PC - launch apps** scheduled task at ppap's interactive sign-in, with no startup delay.
+2. Windows starts `pc-agent.exe` through the **Wake PC - launch apps** scheduled task at Windows startup as ppap using S4U, without an interactive sign-in or a stored Windows password.
 3. The agent connects directly over HTTPS to the phone, bypassing the Windows proxy. It never listens on a network port.
 4. The phone releases the request only for a different boot whose startup time follows the request (with five seconds of clock tolerance).
-5. The agent starts Clash Verge if needed, waits for proxy port 7897, then starts ChatGPT if needed. It records completion before confirming to the phone, so a lost confirmation cannot reopen the apps.
+5. The agent starts the existing Clash Mihomo proxy engine directly if port 7897 is unavailable, then starts the official standalone Codex remote-control daemon and waits for its relay to connect. It records completion before confirming to the phone, so a lost confirmation cannot reopen the apps.
 
-Normal boots without a pending request launch neither app through this helper. No arbitrary command or executable path is accepted from the server. The helper credential is separate from the Shortcut's wake key.
+Normal boots without a pending request launch neither Codex nor the proxy engine through this helper. A helper restart on the same previously enabled boot restores the host; a new boot still requires a qualifying pending request. No arbitrary command or executable path is accepted from the server. The helper credential is separate from the Shortcut's wake key.
 
 ## Installed components
 
@@ -65,7 +65,7 @@ Normal boots without a pending request launch neither app through this helper. N
 - Phone rotating logs: `~/wakebot/service-logs/`
 - PC executable, configuration and logs: this folder (`pc-agent.exe`, `agent.json`, `agent.log`)
 - Rust source: `rust/`
-- Windows installer: `install.ps1` (run as ppap)
+- Windows installer: `install.ps1` (run elevated as ppap; installs an AtStartup/S4U limited-user task)
 
 The phone service restarts an exited server while Termux's service supervisor is running. It cannot restart Android's Termux app after Android force-stops it. The Cloudflare connector remains the existing connector on the phone.
 
@@ -73,7 +73,7 @@ The phone service restarts an exited server while Termux's service supervisor is
 
 In the protected `agent.json`, `poll_seconds` is 3 and `proxy_wait_seconds` is 180. Lower the poll interval to 1 for faster pickup, or raise the proxy wait if this PC needs longer to start Clash. The helper checks proxy readiness every 250 milliseconds, so it does not wait the full timeout when Clash is already ready.
 
-Both graphical apps require an interactive Windows sign-in. This installation does not enable automatic login, change passwords, or bypass the lock screen. Proxy readiness means the local Clash listener accepts connections; it does not prove its remote proxy is online or that ChatGPT is signed in.
+The headless host runs before login. Desktop clicking and graphical apps still require a signed-in Windows session. Automatic login and Windows passwords are unchanged. Clash core uses the existing local Verge configuration; the GUI is no longer launched by this helper. Codex gets an explicit local HTTP proxy and its own protected state at `C:\Users\ppap\.wake-codex` to avoid conflicting with the desktop app. The shorter path is required by Windows local-socket limits. Its initial authentication is copied locally from the existing ChatGPT login; it has separate sessions and plugin configuration. If that login expires, authenticate the headless profile again. No local TCP control port is exposed.
 
 ## Limits and verification
 
@@ -83,6 +83,28 @@ Both graphical apps require an interactive Windows sign-in. This installation do
 - Keep the phone and PC clocks correct.
 - Rust unit tests cover normal/same boot, stale boot, expiry, missing baseline, repeated requests, persistence and completion.
 - `cargo test` runs the Rust unit checks. The opt-in Rust integration check is `cargo test --test live -- --ignored --nocapture`. Set `WAKE_TEST_KEY` to the existing Shortcut key and `WAKE_TEST_BASIC_AUTH` to the existing browser Basic authorization header in your local environment. The check also uses the protected `agent.json` and sends a real wake packet. Clear its queued request afterward if you are not testing a subsequent boot. No service secrets are embedded in the Rust source.
-- Live checks verify the public wake endpoint, agent handshake, wake packet reception, both existing app windows and Clash's listener. A fresh shutdown-to-boot app launch is not verified until that real cycle is performed.
+- Backend/frontend checks pass. The elevated installer must complete its noninteractive S4U test before the startup change is considered installed; inspect `headless-install.log` for the result. The next real shutdown-to-wake cycle and iPad connection must still be verified separately; do not infer either from a running daemon.
 
-No unrelated bot, DDNS, firewall or Windows login settings were changed.
+No unrelated bot, DDNS, firewall or automatic-login settings were changed.
+
+## Headless Codex setup
+
+Install the official standalone Windows Codex CLI first (the desktop-bundled executable lacks daemon package metadata):
+
+```powershell
+irm https://chatgpt.com/codex/install.ps1 | iex
+```
+
+Run `install.ps1` in an elevated PowerShell as ppap after building/copying `pc-agent.exe` and restoring the protected `agent.json`. The installer creates the private headless profile if missing, reuses the existing login locally, and registers the limited-user startup task. The installer needs administrator rights to register S4U; the running agent does not. Keep the existing Clash configuration directory available.
+
+To pair or manage the separate headless host from PowerShell:
+
+```powershell
+$env:CODEX_HOME = "$env:USERPROFILE\.wake-codex"
+$env:HTTPS_PROXY = 'http://127.0.0.1:7897'
+$env:HTTP_PROXY = $env:HTTPS_PROXY
+$env:NO_PROXY = 'localhost,127.0.0.1,192.168.1.18'
+& "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe" remote-control pair --json
+```
+
+Pairing codes expire; generate one when connecting the iPad. CLI remote control is experimental and mobile eligibility may differ. The headless profile can use CLI-compatible plugins, but desktop-only plugins cannot operate the login screen. Never commit `.wake-codex`, `codex-home`, login credentials, or daemon logs.

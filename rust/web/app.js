@@ -3,17 +3,17 @@ const $ = id => document.getElementById(id);
 let auth = '';
 try { auth = localStorage.getItem('wake-device') || ''; } catch {}
 let timer, sending = false, data = null;
-const waiting = new Set(['waiting_for_boot', 'starting_clash', 'waiting_for_proxy', 'starting_chatgpt', 'confirming']);
+const waiting = new Set(['waiting_for_boot', 'starting_clash', 'waiting_for_proxy', 'starting_codex', 'confirming']);
 const messages = {
-  offline: 'Your PC is offline, or Windows has not signed in yet.',
+  offline: 'Your PC is offline or its wake helper is unavailable.',
   online: 'Your PC is online. A wake request opens apps only after a new boot.',
-  waiting_for_boot: 'Wake packet sent. Waiting for a new Windows boot and sign-in.',
-  starting_clash: 'PC checked in. Starting Clash Verge…',
+  waiting_for_boot: 'Wake packet sent. Waiting for a new Windows boot.',
+  starting_clash: 'PC checked in. Starting Clash proxy…',
   waiting_for_proxy: 'Clash is starting. Waiting for its proxy to accept connections…',
-  starting_chatgpt: 'Clash proxy is ready. Starting ChatGPT…',
-  confirming: 'Both apps are running. Waiting for the PC to confirm.',
-  ready: 'Your setup is ready. Clash and ChatGPT are running.',
-  expired: 'The 10-minute request expired. Check power and Windows sign-in, then try again.'
+  starting_codex: 'Clash proxy is ready. Starting Codex…',
+  confirming: 'Codex is connected. Waiting for the PC to confirm.',
+  ready: 'Your setup is ready. Codex remote control is connected.',
+  expired: 'The 10-minute request expired. Check PC power and network, then try again.'
 };
 function paired(value) {
   $('pair-panel').hidden = value;
@@ -45,14 +45,14 @@ function render(status) {
   $('online-badge').classList.toggle('online', status.pc_online);
   const age = status.last_seen ? Math.max(0, Math.round(Date.now() / 1000 - status.last_seen)) : null;
   $('last-seen').textContent = age === null ? 'No PC check-in yet' : age < 10 ? 'PC checked in just now' : `Last PC check-in ${age < 60 ? `${age}s` : `${Math.floor(age / 60)}m`} ago`;
-  const isNewBoot = ['starting_clash', 'waiting_for_proxy', 'starting_chatgpt', 'confirming', 'ready'].includes(stage);
+  const isNewBoot = ['starting_clash', 'waiting_for_proxy', 'starting_codex', 'confirming', 'ready'].includes(stage);
   step('step-request', pending || stage === 'ready', sending);
   step('step-boot', isNewBoot, stage === 'waiting_for_boot');
   step('step-apps', stage === 'ready', isNewBoot && stage !== 'ready');
   $('wake-button').disabled = sending || pending || stage === 'ready';
   $('wake-button').classList.toggle('working', sending || pending);
   $('wake-label').textContent = sending ? 'Sending…' : pending ? 'Getting ready…' : stage === 'ready' ? 'PC is ready' : 'Wake PC';
-  $('wake-subtitle').textContent = stage === 'ready' ? 'Clash and ChatGPT are running.' : pending ? 'You can leave this open and watch.' : 'One tap. Your setup follows.';
+  $('wake-subtitle').textContent = stage === 'ready' ? 'Clash proxy and Codex remote control are ready.' : pending ? 'You can leave this open and watch.' : 'One tap. Your setup follows.';
   const message = messages[stage] || 'Checking your PC…';
   if ($('status-message').textContent !== message) $('status-message').textContent = message;
   $('connection-error').hidden = true; $('live-label').textContent = 'LIVE · EVERY 3 SEC';

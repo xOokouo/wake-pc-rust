@@ -31,11 +31,12 @@ pub struct Boot {
 pub struct Apps {
     pub clash: bool,
     pub proxy: bool,
-    pub chatgpt: bool,
+    #[serde(default)]
+    pub codex: bool,
 }
 
 impl Apps {
-    pub fn ready(&self) -> bool { self.clash && self.proxy && self.chatgpt }
+    pub fn ready(&self) -> bool { self.clash && self.proxy && self.codex }
 }
 
 impl Boot {
@@ -114,7 +115,7 @@ impl Queue {
             else if !online || pending.target_boot.as_ref() != self.boot_id.as_ref() { "waiting_for_boot" }
             else if !apps.clash { "starting_clash" }
             else if !apps.proxy { "waiting_for_proxy" }
-            else if !apps.chatgpt { "starting_chatgpt" }
+            else if !apps.codex { "starting_codex" }
             else { "confirming" }
         } else if self.expired.is_some() { "expired" }
         else if online && self.completed.is_some() && apps.ready() { "ready" }
@@ -194,8 +195,8 @@ mod tests {
         apps.clash = true;
         assert_eq!(q.status(Some(1002.0),&apps,1002.0)["stage"],"waiting_for_proxy");
         apps.proxy = true;
-        assert_eq!(q.status(Some(1002.0),&apps,1002.0)["stage"],"starting_chatgpt");
-        apps.chatgpt = true;
+        assert_eq!(q.status(Some(1002.0),&apps,1002.0)["stage"],"starting_codex");
+        apps.codex = true;
         assert_eq!(q.status(Some(1002.0),&apps,1002.0)["stage"],"confirming");
         q.acknowledge(&"a".repeat(32),"new",1003.0);
         assert_eq!(q.status(Some(1002.0),&apps,1003.0)["stage"],"ready");
