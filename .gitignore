@@ -1,0 +1,25 @@
+# Runtime credentials and device-specific state
+.env
+.env.*
+!.env.example
+.api-key*
+.agent-key*
+.web-password*
+agent.json
+agent-state.json
+launch-state.json
+*.tmp
+*.pem
+*-tunnel.json
+.cloudflared/
+tunnel.yml
+
+# Logs and generated binaries
+*.log
+*.log.*
+service-logs/
+**/target/
+*.exe
+*.pdb
+*.zip
+__pycache__/

@@ -1,0 +1,7 @@
+{
+  "server": "https://wake.ppapxd784.xyz",
+  "key": "REPLACE_WITH_THE_PHONES_AGENT_KEY",
+  "proxy_port": 7897,
+  "proxy_wait_seconds": 180,
+  "poll_seconds": 3
+}

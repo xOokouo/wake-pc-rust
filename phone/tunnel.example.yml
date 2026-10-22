@@ -1,0 +1,6 @@
+tunnel: REPLACE_WITH_YOUR_TUNNEL_UUID
+credentials-file: /data/data/com.termux/files/home/wakebot/wake-tunnel.json
+ingress:
+  - hostname: wake.ppapxd784.xyz
+    service: http://192.168.1.18:8080
+  - service: http_status:404
