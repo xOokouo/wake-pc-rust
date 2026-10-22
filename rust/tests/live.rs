@@ -32,7 +32,15 @@ fn public_api_and_same_boot_gate() -> Result<()> {
     call(&client,base,Method::POST,"/api/agent/ack",&agent,r#"{"boot_id":"x","id":"command"}"#,400)?;
     call(&client,base,Method::GET,"/api/wake",wake,"",404)?;
     for path in ["/.env","/.agent-key","/wake-tunnel.json"] { call(&client,base,Method::GET,path,basic,"",404)?; }
-    assert!(call(&client,base,Method::GET,"/",basic,"",200)?.contains("<button>Wake PC</button>"));
+    let shell = call(&client,base,Method::GET,"/","","",200)?;
+    assert!(shell.contains("id=\"wake-button\"") && shell.contains("/manifest.webmanifest"));
+    let manifest: Value = serde_json::from_str(&call(&client,base,Method::GET,"/manifest.webmanifest","","",200)?)?;
+    assert_eq!(manifest["display"],"standalone");
+    call(&client,base,Method::GET,"/api/browser/status","","",401)?;
+    let status: Value = serde_json::from_str(&call(&client,base,Method::GET,"/api/browser/status",basic,"",200)?)?;
+    assert_eq!(status["ok"],true);
+    assert!(status["pc_online"].is_boolean() && status["stage"].is_string());
+    call(&client,base,Method::POST,"/api/browser/wake",basic,"{}",403)?;
     call(&client,base,Method::POST,"/wake",basic,"csrf=wrong",403)?;
     let script = "$e=Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Boot';Id=27} -MaxEvents 1 -ErrorAction Stop; @{boot_id=('{0}|{1}' -f $e.RecordId,$e.TimeCreated.ToUniversalTime().Ticks);boot_time=([DateTimeOffset]$e.TimeCreated).ToUnixTimeMilliseconds()/1000.0}|ConvertTo-Json -Compress";
     let output = Command::new("powershell.exe").args(["-NoProfile","-Command",script])
@@ -51,6 +59,14 @@ fn public_api_and_same_boot_gate() -> Result<()> {
     assert_eq!(length,102);
     assert_eq!(&packet[..6],&[255;6]);
     assert!(packet[6..102].chunks(6).all(|chunk|chunk == &packet[6..12]));
+    let browser_result: Value = client.post(format!("{base}/api/browser/wake"))
+        .header("Authorization",basic).header("User-Agent","Mozilla/5.0").header("X-Wake-Request","1")
+        .send()?.error_for_status()?.json()?;
+    assert_eq!(browser_result["ok"],true);
+    let (length,sender) = listener.recv_from(&mut packet)?;
+    assert_eq!(sender.ip().to_string(),"192.168.1.18");
+    assert_eq!(length,102);
+    assert_eq!(&packet[..6],&[255;6]);
     let after: Value = serde_json::from_str(&call(&client,base,Method::POST,"/api/agent/poll",&agent,&boot.to_string(),200)?)?;
     assert!(after["launch"].is_null());
     println!("PASS: Rust public API, UI, credential separation, malformed inputs, protected files, real wake packet and same-boot launch blocking");

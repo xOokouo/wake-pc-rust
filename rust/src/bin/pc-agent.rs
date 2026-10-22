@@ -57,18 +57,22 @@ mod pc {
             .filter_map(|l|l.split('"').next()).map(|l|l.to_ascii_lowercase()).collect())
     }
 
-    fn launch_apps(config: &Config, root: &Path) -> Result<()> {
+    fn launch_apps(config: &Config, root: &Path, heartbeat: &mut dyn FnMut()) -> Result<()> {
         if !running()?.contains("clash-verge.exe") {
             command(CLASH).spawn()?;
             log(root,"Started Clash Verge");
         }
+        heartbeat();
+        let mut last_report = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(config.proxy_wait_seconds);
         let address = SocketAddr::from(([127,0,0,1],config.proxy_port));
         loop {
             if TcpStream::connect_timeout(&address,Duration::from_millis(500)).is_ok() { break; }
             if Instant::now() >= deadline { return Err("Clash proxy did not become ready".into()); }
+            if last_report.elapsed() >= Duration::from_secs(3) { heartbeat(); last_report = Instant::now(); }
             thread::sleep(Duration::from_millis(250));
         }
+        heartbeat();
         if !running()?.contains("chatgpt.exe") {
             command("explorer.exe").arg(CHATGPT).spawn()?;
             log(root,"Started ChatGPT");
@@ -76,15 +80,24 @@ mod pc {
         let deadline = Instant::now() + Duration::from_secs(45);
         while !running()?.contains("chatgpt.exe") {
             if Instant::now() >= deadline { return Err("ChatGPT did not start".into()); }
+            if last_report.elapsed() >= Duration::from_secs(3) { heartbeat(); last_report = Instant::now(); }
             thread::sleep(Duration::from_millis(250));
         }
+        heartbeat();
         log(root,&format!("Clash and ChatGPT running; proxy {} ready",config.proxy_port));
         Ok(())
     }
 
-    fn post(client: &Client, config: &Config, path: &str, data: &impl Serialize) -> Result<Value> {
+    fn report(config: &Config, boot: &Boot) -> Result<Value> {
+        let apps = running()?;
+        let proxy = TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],config.proxy_port)),Duration::from_millis(250)).is_ok();
+        Ok(json!({"boot_id":boot.boot_id,"boot_time":boot.boot_time,
+            "apps":{"clash":apps.contains("clash-verge.exe"),"proxy":proxy,"chatgpt":apps.contains("chatgpt.exe")}}))
+    }
+
+    fn post(client: &Client, config: &Config, path: &str, data: &impl Serialize, timeout: u64) -> Result<Value> {
         let response = client.post(format!("{}{}",config.server,path)).bearer_auth(&config.key)
-            .header("User-Agent","Mozilla/5.0").json(data).send()?.error_for_status()?;
+            .header("User-Agent","Mozilla/5.0").timeout(Duration::from_secs(timeout)).json(data).send()?.error_for_status()?;
         use std::io::Read;
         let mut bytes = Vec::new();
         response.take(4097).read_to_end(&mut bytes)?;
@@ -99,12 +112,14 @@ mod pc {
         let path = root.join("agent-state.json");
         let state: State = if path.exists() { serde_json::from_slice(&fs::read(&path)?)? } else { State::default() };
         if state.completed.as_deref() != Some(&launch.id) {
-            launch_apps(config,root)?;
+            launch_apps(config,root,&mut || {
+                if let Ok(data) = report(config,boot) { let _ = post(client,config,"/api/agent/poll",&data,1); }
+            })?;
             // Save before acknowledging, so a lost acknowledgement never relaunches apps.
             save_json(&path,&State { completed: Some(launch.id.clone()) })?;
             log(root,&format!("Completed launch {}",launch.id));
         }
-        post(client,config,"/api/agent/ack",&json!({"id":launch.id,"boot_id":boot.boot_id}))?;
+        post(client,config,"/api/agent/ack",&json!({"id":launch.id,"boot_id":boot.boot_id}),10)?;
         Ok(())
     }
 
@@ -115,7 +130,7 @@ mod pc {
             || !(1..=30).contains(&config.poll_seconds) || !(5..=600).contains(&config.proxy_wait_seconds) {
             return Err("Invalid agent configuration".into());
         }
-        if std::env::args().any(|a|a == "--check-apps") { return launch_apps(&config,&root); }
+        if std::env::args().any(|a|a == "--check-apps") { return launch_apps(&config,&root,&mut || {}); }
         // This direct connection must work before Clash starts or fixes the system proxy.
         let client = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
         let boot = loop {
@@ -128,7 +143,7 @@ mod pc {
         let mut failed = false;
         loop {
             let result: Result<()> = (|| {
-                let value = post(&client,&config,"/api/agent/poll",&boot)?;
+                let value = post(&client,&config,"/api/agent/poll",&report(&config,&boot)?,10)?;
                 let launch: Option<Launch> = serde_json::from_value(value.get("launch").ok_or("Missing launch field")?.clone())?;
                 if let Some(launch) = launch { process_launch(&client,&config,&root,&boot,launch)?; }
                 Ok(())

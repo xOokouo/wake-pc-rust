@@ -1,6 +1,18 @@
 # Wake PC and launch apps (Rust)
 
-Both runtime components are compiled Rust. The existing wake URL, browser button and iPad Shortcut stay the same.
+Both service components are compiled Rust. The existing wake URL and iPad Shortcut stay the same. The website is now an installable iPhone/iPad Home Screen app.
+
+## iPhone and iPad app
+
+Open `https://wake.ppapxd784.xyz` in Safari. Enter the existing wake-page password once to connect this device, then use Share → Add to Home Screen and keep Open as Web App enabled. The Home Screen app may require its own first-time pairing because Safari and installed apps can have separate storage.
+
+The app shows request sent → a new Windows boot online → Clash starting → proxy ready → ChatGPT starting → apps ready. Status refreshes every three seconds while the app is visible. An expired request or an unavailable phone is displayed explicitly. A heartbeat older than twelve seconds is not treated as a live PC. “Apps ready” means the two app processes and the local Clash proxy are running; it does not prove the remote proxy or ChatGPT account is connected.
+
+HTML, CSS, JavaScript, icons and the web-app manifest are embedded in the Rust phone binary. No frontend framework or native iOS build tools are needed. A service worker caches only public app files, never API responses, credentials or wake requests. It cannot wake the PC without a network connection. The device stores its wake-page authorization locally for one-tap access; Disconnect device removes it from that browser/app.
+
+The agent keeps reporting progress while apps start and uses a short reporting timeout so a status update does not stall app startup. A normal boot still never opens apps without a qualifying pending request. A running PC does not count as a new boot merely because you press Wake.
+
+Rust unit tests and the opt-in Rust live test cover the backend. `node rust/tests/web.cjs` checks frontend state changes without a browser; Node is only a development test tool, not a service requirement. Safari appearance and Home Screen installation still need verification on a real iPhone/iPad.
 
 This private repository is a source and deployment-template backup. Credentials, live settings, logs and compiled binaries are deliberately excluded. Paths and application IDs match the original ppap Windows PC and Termux phone; review them before deploying to another machine.
 

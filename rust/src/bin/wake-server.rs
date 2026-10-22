@@ -10,7 +10,7 @@ mod phone {
     use std::{collections::HashMap, fs, io::{self, Read}, net::{Ipv4Addr, UdpSocket}, path::PathBuf};
     use subtle::ConstantTimeEq;
     use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
-    use wake_apps::{Boot, Queue, now, save_json};
+    use wake_apps::{Apps, Boot, Queue, now, save_json};
 
     pub fn token() -> String {
         let mut bytes = [0; 16];
@@ -28,6 +28,8 @@ mod phone {
         address: Ipv4Addr,
         port: u16,
         queue: Queue,
+        last_seen: Option<f64>,
+        apps: Apps,
     }
 
     impl App {
@@ -52,7 +54,8 @@ mod phone {
             let port: u16 = settings.get("WOL_PORT").unwrap_or(&"9").parse()?;
             if port == 0 { return Err("Invalid wake port".into()); }
             Ok(Self { root, basic: format!("Basic {}", STANDARD.encode(format!("wake:{password}"))),
-                api: format!("Bearer {api}"), agent: format!("Bearer {agent}"), csrf: token(), packet, address, port, queue })
+                api: format!("Bearer {api}"), agent: format!("Bearer {agent}"), csrf: token(), packet, address, port, queue,
+                last_seen: None, apps: Apps::default() })
         }
 
         fn save(&self) -> io::Result<()> { save_json(&self.root.join("launch-state.json"), &self.queue) }
@@ -73,16 +76,31 @@ mod phone {
 
         fn handle(&mut self, mut request: Request) {
             let path = request.url().to_owned();
+            if request.method() == &Method::Get {
+                let asset: Option<(&[u8],&str)> = match path.as_str() {
+                    "/" => Some((include_bytes!("../../web/index.html"),"text/html; charset=utf-8")),
+                    "/app.css" => Some((include_bytes!("../../web/app.css"),"text/css; charset=utf-8")),
+                    "/app.js" => Some((include_bytes!("../../web/app.js"),"text/javascript; charset=utf-8")),
+                    "/manifest.webmanifest" => Some((include_bytes!("../../web/manifest.webmanifest"),"application/manifest+json")),
+                    "/sw.js" => Some((include_bytes!("../../web/sw.js"),"text/javascript; charset=utf-8")),
+                    "/icon-180.png" | "/apple-touch-icon.png" => Some((include_bytes!("../../web/icon-180.png"),"image/png")),
+                    "/icon-192.png" | "/favicon.ico" => Some((include_bytes!("../../web/icon-192.png"),"image/png")),
+                    "/icon-512.png" => Some((include_bytes!("../../web/icon-512.png"),"image/png")),
+                    _ => None,
+                };
+                if let Some((bytes,mime)) = asset { public_asset(request,bytes,mime); return; }
+            }
             let api = path.starts_with("/api/");
             let agent = path.starts_with("/api/agent/");
-            let expected = if agent { &self.agent } else if api { &self.api } else { &self.basic };
+            let browser = path.starts_with("/api/browser/");
+            let expected = if agent { &self.agent } else if browser { &self.basic } else if api { &self.api } else { &self.basic };
             let supplied = request.headers().iter().find(|h| h.field.equiv("Authorization"))
                 .map(|h| h.value.as_str()).unwrap_or("");
             if !bool::from(supplied.as_bytes().ct_eq(expected.as_bytes())) {
                 self.reply(request, 401, "Authentication required.", None); return;
             }
-            if request.method() == &Method::Get && path == "/" {
-                self.reply(request, 200, "", None); return;
+            if request.method() == &Method::Get && matches!(path.as_str(),"/api/status" | "/api/browser/status") {
+                self.reply(request,200,"",Some(self.queue.status(self.last_seen,&self.apps,now()))); return;
             }
             if request.method() != &Method::Post {
                 self.reply(request, 404, "Not found.", None); return;
@@ -92,9 +110,11 @@ mod phone {
                     Ok(b) => b, Err(_) => { self.reply(request, 400, "Invalid request.", None); return; }
                 };
                 if path.ends_with("/poll") {
-                    let boot: Boot = match serde_json::from_slice(&body) {
+                    #[derive(Deserialize)] struct Report { #[serde(flatten)] boot: Boot, #[serde(default)] apps: Apps }
+                    let report: Report = match serde_json::from_slice(&body) {
                         Ok(b) => b, Err(_) => { self.reply(request, 400, "Invalid boot identity.", None); return; }
                     };
+                    let boot = report.boot;
                     if !boot.valid(now()) { self.reply(request, 400, "Invalid boot identity.", None); return; }
                     let previous = self.queue.clone();
                     let before = serde_json::to_vec(&previous).unwrap();
@@ -103,6 +123,8 @@ mod phone {
                         self.queue = previous;
                         self.reply(request, 503, "Cannot save launch state.", None); return;
                     }
+                    self.last_seen = Some(now());
+                    self.apps = report.apps;
                     self.reply(request, 200, "", Some(json!({"ok":true,"launch":launch})));
                 } else {
                     #[derive(Deserialize)] struct Ack { id: String, boot_id: String }
@@ -113,14 +135,17 @@ mod phone {
                         self.reply(request, 400, "Invalid acknowledgement.", None); return;
                     }
                     let previous = self.queue.clone();
-                    self.queue.acknowledge(&ack.id, &ack.boot_id);
+                    self.queue.acknowledge(&ack.id, &ack.boot_id, now());
                     if self.save().is_err() { self.queue = previous; self.reply(request, 503, "Cannot save launch state.", None); return; }
                     self.reply(request, 200, "", Some(json!({"ok":true})));
                 }
                 return;
             }
-            if !matches!(path.as_str(), "/wake" | "/api/wake") {
+            if !matches!(path.as_str(), "/wake" | "/api/wake" | "/api/browser/wake") {
                 self.reply(request, 404, "Not found.", None); return;
+            }
+            if browser && !request.headers().iter().any(|h|h.field.equiv("X-Wake-Request") && h.value.as_str() == "1") {
+                self.reply(request,403,"Invalid wake request.",None); return;
             }
             if path == "/wake" {
                 let body = read_body(&mut request, 256).ok().and_then(|b| String::from_utf8(b).ok());
@@ -144,10 +169,19 @@ mod phone {
                 ("Cache-Control","no-store"), ("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")] {
                 response.add_header(Header::from_bytes(name,value).unwrap());
             }
-            if code == 401 { response.add_header(Header::from_bytes("WWW-Authenticate",if api {"Bearer"} else {"Basic realm=\"Wake PC\""}).unwrap()); }
-            if !(path.starts_with("/api/agent/") && code == 200) { eprintln!("{:.0} {} {}",now(),path,code); }
+            if code == 401 && !path.starts_with("/api/browser/") { response.add_header(Header::from_bytes("WWW-Authenticate",if api {"Bearer"} else {"Basic realm=\"Wake PC\""}).unwrap()); }
+            if !((path.starts_with("/api/agent/") || path.ends_with("/status")) && code == 200) { eprintln!("{:.0} {} {}",now(),path,code); }
             let _ = request.respond(response);
         }
+    }
+
+    fn public_asset(request: Request, bytes: &[u8], mime: &str) {
+        let mut response = Response::from_data(bytes.to_vec());
+        for (name,value) in [("Content-Type",mime),("Cache-Control","no-cache"),("X-Content-Type-Options","nosniff"),
+            ("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; frame-ancestors 'none'")] {
+            response.add_header(Header::from_bytes(name,value).unwrap());
+        }
+        let _ = request.respond(response);
     }
 
     fn read_body(request: &mut Request, maximum: usize) -> io::Result<Vec<u8>> {
