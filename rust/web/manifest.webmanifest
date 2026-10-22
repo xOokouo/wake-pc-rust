@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Wake PC",
   "short_name": "Wake",
-  "description": "Wake your home PC and watch your apps get ready.",
+  "description": "Your home PC, from anywhere.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

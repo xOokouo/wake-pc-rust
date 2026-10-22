@@ -8,22 +8,67 @@ mod pc {
     use reqwest::blocking::Client;
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
-    use std::{collections::HashSet, fs, io::Write, net::{SocketAddr, TcpStream}, os::windows::process::CommandExt,
-        path::{Path,PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-    use wake_apps::{Boot, Launch, now, save_json};
+    use std::{collections::HashSet, fs, io::{Write,BufRead,BufReader}, net::{SocketAddr, TcpStream}, os::windows::process::CommandExt,
+        path::{Path,PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
+    use wake_apps::{Boot, Launch, Reconnect, Shutdown, now, save_json};
 
-    const CLASH: &str = r"C:\Program Files\Clash Verge\verge-mihomo.exe";
-    const CLASH_ROOT: &str = r"C:\Users\ppap\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev";
     const CODEX: &str = r"C:\Users\ppap\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe";
+    const HOST_HOME: &str = r"C:\Users\ppap\.codex";
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     #[derive(Deserialize)]
     struct Config { server: String, key: String, proxy_port: u16, proxy_wait_seconds: u64, poll_seconds: u64 }
 
     #[derive(Default, Serialize, Deserialize)]
-    struct State { completed: Option<String>, #[serde(default)] boot_id: Option<String> }
+    struct State { completed: Option<String>, #[serde(default)] boot_id: Option<String>, #[serde(default)] shutdown_id: Option<String>, #[serde(default)] reconnect_id: Option<String> }
 
-    struct Remote { requested: Arc<AtomicBool>, connected: Arc<AtomicBool> }
+    struct Remote { requested: Arc<AtomicBool>, connected: Arc<AtomicBool>, paired: Arc<AtomicBool>, generation: Arc<AtomicU64> }
+
+    impl Remote {
+        fn reconnect(&self) {
+            self.connected.store(false,Ordering::Relaxed);
+            self.paired.store(false,Ordering::Relaxed);
+            self.generation.fetch_add(1,Ordering::SeqCst);
+            self.requested.store(true,Ordering::Relaxed);
+        }
+    }
+
+    fn clients_paired(value: &Value) -> bool {
+        value.get("data").and_then(Value::as_array).is_some_and(|clients| clients.iter().any(|client|client.get("clientId").and_then(Value::as_str).is_some_and(|id| !id.is_empty())))
+    }
+
+    fn inspect_pairing(environment: &str, port: u16) -> Result<bool> {
+        let proxy=format!("http://127.0.0.1:{port}");
+        let mut child=command(CODEX).args(["app-server","--stdio"])
+            .env("CODEX_HOME",HOST_HOME).env("HTTP_PROXY",&proxy).env("HTTPS_PROXY",&proxy)
+            .env("NO_PROXY","localhost,127.0.0.1,192.168.1.18")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+        let mut input=child.stdin.take().unwrap();
+        let output=child.stdout.take().unwrap();
+        let (sender,receiver)=std::sync::mpsc::channel();
+        let reader=thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(std::result::Result::ok) {
+                if let Ok(value)=serde_json::from_str::<Value>(&line) {if sender.send(value).is_err(){break;}}
+            }
+        });
+        let result=(|| -> Result<bool> {
+            writeln!(input,"{}",json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"wake_pairing_check","version":"1.0"},"capabilities":{"experimentalApi":true}}}))?;
+            let deadline=Instant::now()+Duration::from_secs(12);
+            loop {
+                let value=receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                if value.get("id")==Some(&json!(1)) {
+                    if value.get("error").is_some(){return Err("Pairing check initialization failed".into());}
+                    writeln!(input,"{}",json!({"method":"initialized"}))?;
+                    writeln!(input,"{}",json!({"id":2,"method":"remoteControl/client/list","params":{"environmentId":environment,"limit":1}}))?;
+                } else if value.get("id")==Some(&json!(2)) {
+                    if value.get("error").is_some(){return Err("Cannot verify paired devices".into());}
+                    return Ok(clients_paired(&value["result"]));
+                }
+            }
+        })();
+        let _=child.kill();let _=child.wait();let _=reader.join();
+        result
+    }
 
     fn remote_connected(bytes: &[u8]) -> bool {
         serde_json::from_slice::<Value>(bytes).is_ok_and(|v|v["status"] == "connected")
@@ -32,31 +77,88 @@ mod pc {
     fn remote_monitor(root: &Path, port: u16) -> Remote {
         let requested = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
+        let paired = Arc::new(AtomicBool::new(false));
+        let pair_state=paired.clone();
+        let generation=Arc::new(AtomicU64::new(0));
+        let host_generation=generation.clone();
         let (enabled, ready, directory) = (requested.clone(), connected.clone(), root.to_owned());
         thread::spawn(move || loop {
             if enabled.load(Ordering::Relaxed) {
+                let active_generation=host_generation.load(Ordering::SeqCst);
                 let proxy = format!("http://127.0.0.1:{port}");
-                let result = command(CODEX).args(["remote-control","start","--json"])
-                    // Windows AF_UNIX paths must fit SUN_LEN, including Codex's socket suffix.
-                    .env("CODEX_HOME",r"C:\Users\ppap\.wake-codex")
+                let stderr = fs::OpenOptions::new().create(true).append(true).open(directory.join("codex-host-error.log"));
+                let stderr = match stderr {Ok(file)=>file,Err(_)=>{log(&directory,"Cannot open remote host error log");thread::sleep(Duration::from_secs(5));continue;}};
+                let result = command(CODEX).args(["remote-control","--no-daemon","--json"])
+                    // Reuse the normal CLI profile's existing paired host identity.
+                    .env("CODEX_HOME",HOST_HOME)
                     .env("HTTP_PROXY",&proxy).env("HTTPS_PROXY",&proxy)
                     .env("NO_PROXY","localhost,127.0.0.1,192.168.1.18")
-                    .current_dir(&directory).output();
-                let online = result.as_ref().is_ok_and(|o| o.status.success() && remote_connected(&o.stdout));
-                if ready.swap(online,Ordering::Relaxed) != online {
-                    log(&directory,if online {"Codex remote relay connected"} else {"Codex remote relay disconnected; retrying"});
+                    .current_dir(&directory).stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped()).stderr(stderr).spawn();
+                match result {
+                    Ok(mut child) => {
+                        let output=child.stdout.take().unwrap();
+                        let connected=ready.clone();
+                        let paired=pair_state.clone();
+                        let alive=Arc::new(AtomicBool::new(true));
+                        let reader_alive=alive.clone();
+                        let log_root=directory.clone();
+                        let reader=thread::spawn(move || {
+                            let mut checking=false;
+                            for line in BufReader::new(output).lines().map_while(std::result::Result::ok) {
+                                if serde_json::from_str::<Value>(&line).is_ok_and(|v|v.get("status").is_some()) {
+                                    let online=remote_connected(line.as_bytes());
+                                    if connected.swap(online,Ordering::Relaxed) != online {
+                                        log(&log_root,if online {"Codex foreground remote relay connected"} else {"Codex remote relay disconnected"});
+                                    }
+                                    if !online {paired.store(false,Ordering::Relaxed);}
+                                    if online && !checking {
+                                        if let Some(environment)=serde_json::from_str::<Value>(&line).ok().and_then(|v|v["environmentId"].as_str().map(str::to_owned)) {
+                                            checking=true;
+                                            let (pair_flag,host_alive,relay,root)=(paired.clone(),reader_alive.clone(),connected.clone(),log_root.clone());
+                                            thread::spawn(move || {
+                                                while host_alive.load(Ordering::Relaxed) {
+                                                    let verified=relay.load(Ordering::Relaxed) && inspect_pairing(&environment,port).unwrap_or(false);
+                                                    if !host_alive.load(Ordering::Relaxed){break;}
+                                                    if pair_flag.swap(verified,Ordering::Relaxed)!=verified {
+                                                        log(&root,if verified {"Existing paired device verified for automatic host"}else{"Automatic host has no verified paired device"});
+                                                    }
+                                                    for _ in 0..30 {if !host_alive.load(Ordering::Relaxed){break;} thread::sleep(Duration::from_secs(1));}
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            reader_alive.store(false,Ordering::Relaxed);
+                            paired.store(false,Ordering::Relaxed);
+                            connected.store(false,Ordering::Relaxed);
+                        });
+                        let mut restarting=false;
+                        loop {
+                            if active_generation != host_generation.load(Ordering::SeqCst) {
+                                restarting=true;
+                                // The Child handle belongs only to this supervised host.
+                                let _=child.kill(); let _=child.wait(); break;
+                            }
+                            match child.try_wait() {
+                                Ok(Some(_))=>break,
+                                Ok(None)=>thread::sleep(Duration::from_millis(250)),
+                                Err(_)=>{let _=child.kill();let _=child.wait();break;}
+                            }
+                        }
+                        alive.store(false,Ordering::Relaxed);
+                        let _=reader.join();
+                        ready.store(false,Ordering::Relaxed);
+                        log(&directory,if restarting {"Restarting supervised CLI host after authenticated reconnect request"}else{"Codex remote host exited; restarting"});
+                        if restarting {continue;}
+                    },
+                    Err(error)=>log(&directory,&format!("Cannot start Codex remote host: {error}")),
                 }
-                if !online {
-                    let message = match result {
-                        Ok(o) => String::from_utf8_lossy(&o.stderr).chars().take(512).collect::<String>(),
-                        Err(e) => e.to_string(),
-                    };
-                    log(&directory,&format!("Codex not ready: {message}"));
-                }
-                thread::sleep(Duration::from_secs(10));
+                thread::sleep(Duration::from_secs(5));
             } else { thread::sleep(Duration::from_secs(1)); }
         });
-        Remote { requested, connected }
+        Remote { requested, connected, paired, generation }
     }
 
     fn command(program: &str) -> Command {
@@ -94,25 +196,31 @@ mod pc {
             .filter_map(|l|l.split('"').next()).map(|l|l.to_ascii_lowercase()).collect())
     }
 
+    fn shutdown_supported() -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| command("C:\\Windows\\System32\\whoami.exe").arg("/priv").output()
+            .is_ok_and(|o|o.status.success() && String::from_utf8_lossy(&o.stdout).contains("SeShutdownPrivilege")))
+    }
+
     fn launch_apps(config: &Config, root: &Path, remote: &Remote, heartbeat: &mut dyn FnMut()) -> Result<()> {
         let address = SocketAddr::from(([127,0,0,1],config.proxy_port));
         if TcpStream::connect_timeout(&address,Duration::from_millis(500)).is_err() {
-            let file = fs::OpenOptions::new().create(true).append(true).open(root.join("clash-core.log"))?;
-            command(CLASH).args(["-d",CLASH_ROOT,"-f"])
-                .arg(Path::new(CLASH_ROOT).join("clash-verge.yaml"))
-                .stdin(std::process::Stdio::null()).stdout(file.try_clone()?).stderr(file).spawn()?;
-            log(root,"Started Clash proxy engine without desktop");
+            log(root,"Waiting for automatic MihomoChatGPT service; no Verge core will be launched");
         }
         heartbeat();
         let mut last_report = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(config.proxy_wait_seconds);
         loop {
             if TcpStream::connect_timeout(&address,Duration::from_millis(500)).is_ok() { break; }
-            if Instant::now() >= deadline { return Err("Clash proxy did not become ready".into()); }
+            if Instant::now() >= deadline { return Err("MihomoChatGPT service did not open the proxy port".into()); }
             if last_report.elapsed() >= Duration::from_secs(3) { heartbeat(); last_report = Instant::now(); }
             thread::sleep(Duration::from_millis(250));
         }
         heartbeat();
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}",config.proxy_port))?;
+        let probe = Client::builder().no_proxy().proxy(proxy).timeout(Duration::from_secs(8)).build()?;
+        let response = probe.head("https://chatgpt.com").send()?;
+        if !response.status().is_success() { return Err(format!("Mihomo reached ChatGPT but returned HTTP {}",response.status()).into()); }
         remote.requested.store(true,Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(config.proxy_wait_seconds);
         while !remote.connected.load(Ordering::Relaxed) {
@@ -121,7 +229,7 @@ mod pc {
             thread::sleep(Duration::from_millis(250));
         }
         heartbeat();
-        log(root,&format!("Codex remote relay connected; Clash proxy {} ready",config.proxy_port));
+        log(root,&format!("Codex remote relay connected; Mihomo proxy {} ready",config.proxy_port));
         Ok(())
     }
 
@@ -129,7 +237,8 @@ mod pc {
         let apps = running()?;
         let proxy = TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],config.proxy_port)),Duration::from_millis(250)).is_ok();
         Ok(json!({"boot_id":boot.boot_id,"boot_time":boot.boot_time,
-            "apps":{"clash":apps.contains("verge-mihomo.exe") || apps.contains("verge-mihomo-alpha.exe"),"proxy":proxy,"codex":remote.connected.load(Ordering::Relaxed)}}))
+            "shutdown_supported":shutdown_supported(),"reconnect_supported":true,
+            "apps":{"clash":apps.contains("mihomo.exe"),"proxy":proxy,"codex":remote.connected.load(Ordering::Relaxed),"paired":remote.paired.load(Ordering::Relaxed)}}))
     }
 
     fn post(client: &Client, config: &Config, path: &str, data: &impl Serialize, timeout: u64) -> Result<Value> {
@@ -153,10 +262,30 @@ mod pc {
                 if let Ok(data) = report(config,boot,remote) { let _ = post(client,config,"/api/agent/poll",&data,1); }
             })?;
             // Save before acknowledging, so a lost acknowledgement never relaunches apps.
-            save_json(&path,&State { completed: Some(launch.id.clone()), boot_id: Some(boot.boot_id.clone()) })?;
+            save_json(&path,&State { completed: Some(launch.id.clone()), boot_id: Some(boot.boot_id.clone()), shutdown_id: state.shutdown_id, reconnect_id: state.reconnect_id })?;
             log(root,&format!("Completed launch {}",launch.id));
         }
         post(client,config,"/api/agent/ack",&json!({"id":launch.id,"boot_id":boot.boot_id}),10)?;
+        Ok(())
+    }
+
+    fn process_reconnect(client: &Client, config: &Config, root: &Path, boot: &Boot, remote: &Remote, reconnect: Reconnect) -> Result<()> {
+        if !reconnect.valid(&boot.boot_id,now()) {return Err("Invalid or expired reconnect request".into());}
+        let path=root.join("agent-state.json");
+        let mut state: State=if path.exists(){serde_json::from_slice(&fs::read(&path)?)?}else{State::default()};
+        if state.reconnect_id.as_deref()!=Some(&reconnect.id) {
+            // Durable deduplication precedes the restart. A helper crash starts a fresh
+            // host on the same boot, so a repeated command only waits for that host.
+            state.reconnect_id=Some(reconnect.id.clone());
+            state.boot_id=Some(boot.boot_id.clone());
+            save_json(&path,&state)?;
+            remote.reconnect();
+            log(root,"Accepted authenticated, boot-bound CLI reconnect request");
+        }
+        launch_apps(config,root,remote,&mut || {
+            if let Ok(data)=report(config,boot,remote){let _=post(client,config,"/api/agent/poll",&data,1);}
+        })?;
+        post(client,config,"/api/agent/reconnect-ack",&reconnect,10)?;
         Ok(())
     }
 
@@ -178,7 +307,7 @@ mod pc {
         };
         if std::env::args().any(|a|a == "--check-apps") {
             launch_apps(&config,&root,&remote,&mut || {})?;
-            save_json(&root.join("agent-state.json"),&State { completed: None, boot_id: Some(boot.boot_id) })?;
+            save_json(&root.join("agent-state.json"),&State { completed: None, boot_id: Some(boot.boot_id), shutdown_id: None, reconnect_id: None })?;
             return Ok(());
         }
         log(&root,&format!("Rust agent ready; boot {}; no automatic app launch",boot.boot_id));
@@ -194,7 +323,25 @@ mod pc {
             let result: Result<()> = (|| {
                 let value = post(&client,&config,"/api/agent/poll",&report(&config,&boot,&remote)?,10)?;
                 let launch: Option<Launch> = serde_json::from_value(value.get("launch").ok_or("Missing launch field")?.clone())?;
-                if let Some(launch) = launch { process_launch(&client,&config,&root,&boot,&remote,launch)?; }
+                if let Some(shutdown) = value.get("shutdown").filter(|v| !v.is_null()) {
+                    let shutdown: Shutdown = serde_json::from_value(shutdown.clone())?;
+                    if !shutdown_supported() || !shutdown.valid(&boot.boot_id,now()) { return Err("Invalid or unsupported shutdown request".into()); }
+                    let mut state: State = if state_path.exists() { serde_json::from_slice(&fs::read(&state_path)?)? } else { State::default() };
+                    if state.shutdown_id.as_deref() != Some(&shutdown.id) {
+                        post(&client,&config,"/api/agent/shutdown-ack",&shutdown,5)?;
+                        state.shutdown_id = Some(shutdown.id);
+                        state.boot_id = None;
+                        save_json(&state_path,&state)?;
+                        log(&root,"Executing authenticated, boot-bound shutdown request");
+                        if !command("C:\\Windows\\System32\\shutdown.exe").args(["/s","/t","0"]).status()?.success() {
+                            return Err("Windows refused shutdown; request will not be replayed".into());
+                        }
+                    }
+                    return Ok(());
+                }
+                if let Some(reconnect)=value.get("reconnect").filter(|v|!v.is_null()) {
+                    process_reconnect(&client,&config,&root,&boot,&remote,serde_json::from_value(reconnect.clone())?)?;
+                } else if let Some(launch) = launch { process_launch(&client,&config,&root,&boot,&remote,launch)?; }
                 Ok(())
             })();
             match &result {
@@ -208,7 +355,7 @@ mod pc {
 
     #[cfg(test)]
     mod tests {
-        use super::remote_connected;
+        use super::{remote_connected,clients_paired};
         #[test]
         fn daemon_running_is_not_remote_connected() {
             assert!(!remote_connected(br#"{"status":"running"}"#));
@@ -216,6 +363,13 @@ mod pc {
             assert!(!remote_connected(br#"{"status":"errored"}"#));
             assert!(!remote_connected(b"not json"));
             assert!(remote_connected(br#"{"status":"connected","daemon":{"status":"running"}}"#));
+        }
+        #[test]
+        fn readiness_needs_a_verified_paired_client() {
+            assert!(!clients_paired(&serde_json::json!({"data":[]})));
+            assert!(!clients_paired(&serde_json::json!({"status":"connected"})));
+            assert!(!clients_paired(&serde_json::json!({"data":[{}]})));
+            assert!(clients_paired(&serde_json::json!({"data":[{"clientId":"known-device"}]})));
         }
     }
 }

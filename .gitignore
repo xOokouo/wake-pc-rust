@@ -8,6 +8,7 @@
 agent.json
 agent-state.json
 launch-state.json
+.push-state.json
 *.tmp
 *.pem
 *-tunnel.json
