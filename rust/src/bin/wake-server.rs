@@ -191,6 +191,7 @@ mod phone {
                     if !boot.valid(now()) { self.reply(request, 400, "Invalid boot identity.", None); return; }
                     let previous = self.queue.clone();
                     let before = serde_json::to_vec(&previous).unwrap();
+                    self.queue.reconcile_heartbeat(&boot, &report.apps, now());
                     let launch = self.queue.poll(&boot, now());
                     if report.apps.ready() && self.queue.codex_ready_boot.as_deref() != Some(boot.boot_id.as_str()) {
                         self.queue.add_event("codex_ready", now(), Some(boot.boot_id.clone()));

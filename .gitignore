@@ -27,3 +27,6 @@ __pycache__/
 
 codex-home/
 .wake-codex/
+
+# Private external proxy credentials
+.proxy-credentials.json*

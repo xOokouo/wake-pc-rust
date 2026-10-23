@@ -152,6 +152,20 @@ with tempfile.TemporaryDirectory(prefix='wake-security-') as folder:
         assert call('/api/agent/poll',agent,'POST',boot)['reconnect'] is None
         final_status=call('/api/browser/status',basic)
         assert any(event['type']=='codex_reconnected' for event in final_status['history'])
+        # A ready heartbeat must repair a lost launch acknowledgement.
+        time.sleep(3.1)
+        boot['apps']['codex']=False
+        call('/api/agent/poll',agent,'POST',boot)
+        call('/api/browser/wake',basic,'POST',headers=good)
+        issued=call('/api/agent/poll',agent,'POST',boot)['launch']
+        assert issued is not None
+        assert call('/api/browser/status',basic)['stage']=='starting_codex'
+        boot['apps']['codex']=True
+        healed=call('/api/agent/poll',agent,'POST',boot)
+        assert healed['launch'] is None, 'Ready heartbeat must settle the issued request without a separate ack'
+        healed_status=call('/api/browser/status',basic)
+        assert healed_status['stage']=='ready' and healed_status['expires_at'] is None
+        assert healed_status['wake_retry'] is None
         for i in range(10):
             call('/api/browser/status','Basic wrong',headers={'CF-Connecting-IP':'198.51.100.123'},expect=401)
         call('/api/browser/status','Basic wrong',headers={'CF-Connecting-IP':'198.51.100.123'},expect=429)

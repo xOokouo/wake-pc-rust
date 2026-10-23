@@ -58,7 +58,7 @@ function render(status) {
   $('online-badge').textContent = status.pc_online ? 'Online' : 'Offline';
   $('online-badge').classList.toggle('online', status.pc_online);
   const age = status.last_seen ? Math.max(0, Math.round(Date.now() / 1000 - status.last_seen)) : null;
-  $('last-seen').textContent = age === null ? 'No PC check-in yet' : age < 10 ? 'PC checked in just now' : `Last PC check-in ${age < 60 ? `${age}s` : `${Math.floor(age / 60)}m`} ago`;
+  $('last-seen').textContent = age === null ? 'No PC check-in yet' : !status.pc_online ? `${formatDowntime(age)} down` : age < 10 ? 'PC checked in just now' : `Last PC check-in ${formatDowntime(age)} ago`;
   const awaitingBoot = stage === 'waiting_for_boot' || stage === 'waiting_for_shutdown';
   const isNewBoot = status.pc_online && !awaitingBoot;
   step('step-request', pending || stage === 'ready' || stage === 'pairing_required', sending);
@@ -83,6 +83,10 @@ function render(status) {
   const message = stage === 'expired' && status.pc_online ? 'The earlier request expired, but your PC is online. Start remote access without rebooting.' : messages[stage] || 'Checking your PC…';
   if ($('status-message').textContent !== message) $('status-message').textContent = message;
   $('connection-error').hidden = true; $('live-label').textContent = 'LIVE';
+}
+function formatDowntime(seconds) {
+  const minutes = Math.floor(Math.max(0, seconds) / 60), hours = Math.floor(minutes / 60);
+  return hours ? `${hours}${hours === 1 ? 'hr' : 'hrs'} ${minutes % 60}min` : minutes ? `${minutes}min` : `${Math.floor(Math.max(0, seconds))}s`;
 }
 function formatTimestamp(value) {
   if (!value) return '';

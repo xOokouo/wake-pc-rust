@@ -8,7 +8,6 @@ $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 if ($account -notmatch '\\ppap$') { throw 'Run this installer as ppap, not the sandbox user' }
 $codex = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
 if (!(Test-Path -LiteralPath $codex)) { throw 'Install the official standalone Codex CLI first' }
-if (!(Get-Service -Name MihomoChatGPT -ErrorAction SilentlyContinue)) { throw 'Install the automatic standalone MihomoChatGPT service first; Verge is no longer used.' }
 $hostRoot = Join-Path $env:USERPROFILE '.codex'
 if (!(Test-Path -LiteralPath (Join-Path $hostRoot 'auth.json'))) { throw 'Sign in to the normal Codex profile first; its existing paired host identity is required.' }
 $action = New-ScheduledTaskAction -Execute $agent -WorkingDirectory $agentRoot

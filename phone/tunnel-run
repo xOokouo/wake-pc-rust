@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/sh
+exec 2>&1
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY=localhost,127.0.0.1,::1,192.168.1.18
+export no_proxy="$NO_PROXY"
+exec /data/data/com.termux/files/usr/bin/cloudflared tunnel --config /data/data/com.termux/files/home/wakebot/tunnel.yml run

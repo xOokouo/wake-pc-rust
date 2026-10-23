@@ -77,6 +77,8 @@ pub struct Pending {
     #[serde(default)]
     pub allow_current_boot: bool,
     #[serde(default)]
+    pub allow_resume: bool,
+    #[serde(default)]
     pub wake_attempts: u32,
     #[serde(default)]
     pub last_wake_attempt: Option<f64>,
@@ -160,7 +162,7 @@ impl Queue {
         if self.pending.as_ref().is_some_and(|p| p.expires_at > now) { return; }
         self.expired = None;
         self.pending = Some(Pending { id, baseline: self.boot_id.clone(), created_at: now,
-            expires_at: now + 600.0, target_boot: None, allow_current_boot: false, wake_attempts: 0, last_wake_attempt: None });
+            expires_at: now + 600.0, target_boot: None, allow_current_boot: false, allow_resume: false, wake_attempts: 0, last_wake_attempt: None });
     }
 
     pub fn shutting_down_current_boot(&self) -> bool {
@@ -171,7 +173,11 @@ impl Queue {
         // Repeated taps preserve the original expiry, boot gate and retry schedule.
         if self.pending.as_ref().is_some_and(|p| p.expires_at > time) { return; }
         if online && !self.shutting_down_current_boot() { self.start_online(id, time); }
-        else { self.request(id, time); }
+        else {
+            let allow_resume = !self.shutting_down_current_boot();
+            self.request(id, time);
+            self.pending.as_mut().unwrap().allow_resume = allow_resume;
+        }
     }
 
     pub fn awaiting_boot(&self, time: f64) -> bool {
@@ -202,6 +208,30 @@ impl Queue {
         true
     }
 
+    pub fn reconcile_heartbeat(&mut self, boot: &Boot, apps: &Apps, time: f64) {
+        // Discard commands that cannot execute on this boot. An acknowledged
+        // shutdown remains a tombstone until the next boot, preserving queued wake.
+        if self.shutdown.as_ref().is_some_and(|s|
+            s.boot_id != boot.boot_id || (!s.acknowledged && time >= s.expires_at)) {
+            self.shutdown = None;
+        }
+        if self.reconnect.as_ref().is_some_and(|r|
+            r.boot_id != boot.boot_id || time >= r.expires_at) {
+            self.reconnect = None;
+        }
+        let shutting_down = self.shutdown.as_ref().is_some_and(|s| s.boot_id == boot.boot_id);
+        let reconnecting = self.reconnect.as_ref().is_some_and(|r| r.valid(&boot.boot_id, time));
+        if !apps.ready() || shutting_down || reconnecting { return; }
+        // Only finish an access request already issued to this exact boot.
+        // Never complete a request still waiting for its qualifying next boot.
+        if let Some(id) = self.pending.as_ref().filter(|p|
+            p.target_boot.as_deref() == Some(boot.boot_id.as_str()) && time < p.expires_at)
+            .map(|p| p.id.clone()) {
+            self.acknowledge(&id, &boot.boot_id, time);
+        }
+        if self.pending.is_none() { self.expired = None; }
+    }
+
     pub fn poll(&mut self, boot: &Boot, now: f64) -> Option<Launch> {
         self.boot_id = Some(boot.boot_id.clone());
         self.boot_time = Some(boot.boot_time);
@@ -215,8 +245,10 @@ impl Queue {
         // Five seconds tolerates small phone/PC clock differences.
         if pending.allow_current_boot {
             if baseline != &boot.boot_id { self.pending = None; return None; }
-        } else if baseline == &boot.boot_id || boot.boot_time < pending.created_at - 5.0 { return None; }
-        let record_success = pending.target_boot.is_none() && !pending.allow_current_boot;
+        } else if baseline == &boot.boot_id {
+            if !pending.allow_resume { return None; }
+        } else if boot.boot_time < pending.created_at - 5.0 { return None; }
+        let record_success = pending.target_boot.is_none() && !pending.allow_current_boot && baseline != &boot.boot_id;
         let launch = Launch { id: pending.id.clone(), expires_at: pending.expires_at };
         self.pending.as_mut().unwrap().target_boot = Some(boot.boot_id.clone());
         if record_success {
@@ -254,7 +286,7 @@ impl Queue {
             else if !apps.codex { "starting_codex" }
             else if !apps.paired { "pairing_required" }
             else { "confirming" }
-        } else if self.expired.is_some() { "expired" }
+        } else if self.expired.is_some() && !online { "expired" }
         else if online && apps.codex && !apps.paired { "pairing_required" }
         else if online && apps.ready() { "ready" }
         else if online { "online" } else { "offline" };
@@ -447,6 +479,101 @@ mod tests {
         assert!(q.poll(&boot("new", 1026.0), 1027.0).is_some());
         assert!(!q.wake_retry_due(1030.0), "Qualifying new boot stops packets");
         assert!(q.shutdown.is_none());
+    }
+
+    #[test]
+    fn heartbeat_finishes_issued_request_when_launch_ack_was_lost() {
+        let mut q = Queue::default();
+        let current = boot("current",900.0);
+        let ready = Apps { clash:true, proxy:true, codex:true, paired:true };
+        q.poll(&current,1000.0);
+        q.request_access("a".repeat(32),1001.0,true);
+        q.poll(&current,1002.0).unwrap();
+        let mut q: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        q.reconcile_heartbeat(&current,&Apps::default(),1003.0);
+        assert!(q.pending.is_some(), "Unready host cannot complete a launch");
+        q.reconcile_heartbeat(&current,&ready,1004.0);
+        assert!(q.poll(&current,1004.0).is_none());
+        assert_eq!(q.completed.as_deref(),Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(q.status(Some(1004.0),&ready,1004.0)["stage"],"ready");
+        q.expired=Some("stale".into());
+        q.reconcile_heartbeat(&current,&ready,1005.0);
+        assert!(q.expired.is_none());
+    }
+
+    #[test]
+    fn heartbeat_cannot_cancel_acknowledged_shutdown_or_new_boot_gate() {
+        let mut q = Queue::default();
+        let current = boot("current",900.0);
+        let ready = Apps { clash:true, proxy:true, codex:true, paired:true };
+        q.poll(&current,1000.0);
+        q.shutdown=Some(Shutdown { id:"c".repeat(32),boot_id:"current".into(),expires_at:1010.0,acknowledged:true });
+        q.request_access("a".repeat(32),1001.0,true);
+        q.reconcile_heartbeat(&current,&ready,1020.0);
+        assert!(q.poll(&current,1020.0).is_none());
+        assert!(q.shutdown.is_some());
+        assert!(q.awaiting_boot(1020.0));
+        let next=boot("next",1021.0);
+        q.reconcile_heartbeat(&next,&ready,1022.0);
+        assert!(q.shutdown.is_none());
+        assert!(q.pending.is_some(), "A new boot must first receive its launch");
+        assert!(q.poll(&next,1022.0).is_some());
+        q.reconcile_heartbeat(&next,&ready,1023.0);
+        assert!(q.pending.is_none());
+    }
+
+    #[test]
+    fn heartbeat_cleans_expired_commands_but_preserves_live_reconnect() {
+        let mut q=Queue::default();
+        let current=boot("current",900.0);
+        let ready=Apps { clash:true,proxy:true,codex:true,paired:true };
+        q.poll(&current,1000.0);
+        q.start_online("a".repeat(32),1001.0);
+        q.reconnect=Some(Reconnect { id:"b".repeat(32),boot_id:"current".into(),expires_at:1010.0,acknowledged:false });
+        q.reconcile_heartbeat(&current,&ready,1002.0);
+        assert!(q.pending.is_some());
+        assert!(q.reconnect.is_some());
+        q.shutdown=Some(Shutdown { id:"c".repeat(32),boot_id:"current".into(),expires_at:1005.0,acknowledged:false });
+        q.reconcile_heartbeat(&current,&ready,1011.0);
+        assert!(q.reconnect.is_none());
+        assert!(q.shutdown.is_none());
+        assert!(q.pending.is_none());
+    }
+
+    #[test]
+    fn offline_access_accepts_same_boot_after_heartbeat_gap_and_reload() {
+        let mut q = Queue::default();
+        q.poll(&boot("current", 900.0), 1000.0);
+        q.request_access("a".repeat(32), 1020.0, false);
+        assert!(q.wake_retry_due(1020.0));
+        let mut q: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        let launch = q.poll(&boot("current", 900.0), 1021.0).unwrap();
+        assert!(!q.wake_retry_due(1021.0));
+        assert_eq!(q.last_successful_wake_at, None);
+        q.acknowledge(&launch.id, "current", 1022.0);
+        let apps = Apps { clash:true, proxy:true, codex:true, paired:true };
+        assert_eq!(q.status(Some(1022.0), &apps, 1022.0)["stage"], "ready");
+    }
+
+    #[test]
+    fn offline_access_after_shutdown_still_requires_a_new_boot() {
+        let mut q = Queue::default();
+        q.poll(&boot("current", 900.0), 1000.0);
+        q.shutdown = Some(Shutdown { id:"c".repeat(32), boot_id:"current".into(), expires_at:1010.0, acknowledged:true });
+        q.request_access("a".repeat(32), 1020.0, false);
+        assert!(q.poll(&boot("current",900.0),1021.0).is_none());
+        assert!(q.wake_retry_due(1021.0));
+        assert!(q.poll(&boot("next",1022.0),1023.0).is_some());
+    }
+
+    #[test]
+    fn expired_request_does_not_hide_a_healthy_online_host() {
+        let mut q = Queue::default();
+        q.poll(&boot("current",900.0),1000.0);
+        q.expired = Some("old-request".into());
+        let apps = Apps { clash:true, proxy:true, codex:true, paired:true };
+        assert_eq!(q.status(Some(1000.0),&apps,1001.0)["stage"],"ready");
+        assert_eq!(q.status(Some(1000.0),&apps,1020.0)["stage"],"expired");
     }
 
     #[test]
